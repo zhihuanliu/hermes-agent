@@ -63,6 +63,20 @@ from agent.redact import redact_sensitive_text
 logger = logging.getLogger(__name__)
 
 
+def _fallback_max_iterations(user_config: Dict[str, Any]) -> int:
+    """Resolve max_iterations when running against an older gateway.run module."""
+    agent_cfg = user_config.get("agent", {})
+    if isinstance(agent_cfg, dict) and "max_turns" in agent_cfg:
+        try:
+            return int(agent_cfg["max_turns"])
+        except (TypeError, ValueError):
+            pass
+    try:
+        return int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
+    except (TypeError, ValueError):
+        return 90
+
+
 def _hermes_version() -> str:
     """Return the hermes-agent version string, or "dev" if it can't be resolved.
 
@@ -865,6 +879,9 @@ class APIServerAdapter(BasePlatformAdapter):
         # resolves requests by session key, while API clients address the
         # in-flight run by run_id.
         self._run_approval_sessions: Dict[str, str] = {}
+        # Active clarify session key for each run_id. Clarify resolves by
+        # clarify_id, but cancellation/sweep cleanup needs this register key.
+        self._run_clarify_sessions: Dict[str, str] = {}
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         # Concurrency cap shared across all agent-serving endpoints
         # (/v1/chat/completions, /v1/responses, /v1/runs). Read from
@@ -1238,8 +1255,8 @@ class APIServerAdapter(BasePlatformAdapter):
         global defaults for this agent instance only.
         """
         from run_agent import AIAgent
+        from gateway import run as gateway_run
         from gateway.run import (
-            _current_max_iterations,
             _resolve_runtime_agent_kwargs,
             _resolve_gateway_model,
             _load_gateway_config,
@@ -1311,7 +1328,11 @@ class APIServerAdapter(BasePlatformAdapter):
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
 
-        max_iterations = _current_max_iterations()
+        current_max_iterations = getattr(gateway_run, "_current_max_iterations", None)
+        if callable(current_max_iterations):
+            max_iterations = current_max_iterations()
+        else:
+            max_iterations = _fallback_max_iterations(user_config)
 
         # Load fallback provider chain so the API server platform has the
         # same fallback behaviour as Telegram/Discord/Slack (fixes #4954).
@@ -1468,8 +1489,10 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_events_sse": True,
                 "run_stop": True,
                 "run_approval_response": True,
+                "run_clarification_response": True,
                 "tool_progress_events": True,
                 "approval_events": True,
+                "clarify_events": True,
                 "session_resources": True,
                 "session_chat": True,
                 "session_chat_streaming": True,
@@ -1494,6 +1517,10 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                 "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
                 "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
+                "run_clarification": {
+                    "method": "POST",
+                    "path": "/v1/runs/{run_id}/clarifications/{clarify_id}/respond",
+                },
                 "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
                 "skills": {"method": "GET", "path": "/v1/skills"},
                 "toolsets": {"method": "GET", "path": "/v1/toolsets"},
@@ -4225,6 +4252,7 @@ class APIServerAdapter(BasePlatformAdapter):
         # concurrent runs can intentionally share them, and resolving an
         # approval for one run must not unblock another run's dangerous command.
         approval_session_key = run_id
+        clarify_session_key = approval_session_key
         ephemeral_system_prompt = instructions
         loop = asyncio.get_running_loop()
         q: "asyncio.Queue[Optional[Dict]]" = asyncio.Queue()
@@ -4232,6 +4260,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_streams[run_id] = q
         self._run_streams_created[run_id] = created_at
         self._run_approval_sessions[run_id] = approval_session_key
+        self._run_clarify_sessions[run_id] = clarify_session_key
 
         event_cb = self._make_run_event_callback(run_id, loop)
 
@@ -4272,6 +4301,44 @@ class APIServerAdapter(BasePlatformAdapter):
                     route=route,
                 )
                 self._active_run_agents[run_id] = agent
+
+                def _clarify_callback_sync(question: str, choices) -> str:
+                    from tools import clarify_gateway
+
+                    clarify_id = uuid.uuid4().hex[:10]
+                    entry = clarify_gateway.register(
+                        clarify_id=clarify_id,
+                        session_key=clarify_session_key,
+                        question=question,
+                        choices=list(choices) if choices else None,
+                    )
+                    event = entry.signature()
+                    event.update({
+                        "event": "clarify.request",
+                        "run_id": run_id,
+                        "timestamp": time.time(),
+                    })
+                    self._set_run_status(
+                        run_id,
+                        "waiting_for_clarify",
+                        last_event="clarify.request",
+                        clarify_id=clarify_id,
+                    )
+                    try:
+                        loop.call_soon_threadsafe(q.put_nowait, event)
+                    except Exception:
+                        pass
+
+                    timeout = clarify_gateway.get_clarify_timeout()
+                    response = clarify_gateway.wait_for_response(
+                        clarify_id,
+                        timeout=float(timeout),
+                    )
+                    if response is None or response == "":
+                        return f"[user did not respond within {int(timeout / 60)}m]"
+                    return response
+
+                agent.clarify_callback = _clarify_callback_sync
 
                 def _approval_notify(approval_data: Dict[str, Any]) -> None:
                     event = dict(approval_data or {})
@@ -4424,6 +4491,12 @@ class APIServerAdapter(BasePlatformAdapter):
                     unregister_gateway_notify(approval_session_key)
                 except Exception:
                     pass
+                try:
+                    from tools.clarify_gateway import clear_session
+
+                    clear_session(clarify_session_key)
+                except Exception:
+                    pass
                 # Sentinel: signal SSE stream to close
                 try:
                     q.put_nowait(None)
@@ -4432,6 +4505,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_agents.pop(run_id, None)
                 self._active_run_tasks.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
+                self._run_clarify_sessions.pop(run_id, None)
 
         task = asyncio.create_task(_run_and_close())
         self._active_run_tasks[run_id] = task
@@ -4604,6 +4678,88 @@ class APIServerAdapter(BasePlatformAdapter):
             "resolved": resolved,
         })
 
+    async def _handle_run_clarification(self, request: "web.Request") -> "web.Response":
+        """Resolve a pending clarify prompt for a /v1/runs worker."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        run_id = request.match_info["run_id"]
+        clarify_id = request.match_info["clarify_id"]
+
+        status = self._run_statuses.get(run_id)
+        if status is None:
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+
+        response = str(body.get("response") or body.get("answer") or "").strip()
+        if not response:
+            return web.json_response(
+                _openai_error(
+                    "Missing clarification response",
+                    code="missing_response",
+                ),
+                status=400,
+            )
+
+        if status.get("clarify_id") != clarify_id:
+            return web.json_response(
+                _openai_error(
+                    f"Run has no pending clarification: {run_id}/{clarify_id}",
+                    code="clarify_not_pending",
+                ),
+                status=409,
+            )
+
+        try:
+            from tools.clarify_gateway import resolve_gateway_clarify
+
+            resolved = resolve_gateway_clarify(clarify_id, response)
+        except Exception as exc:
+            logger.exception("[api_server] clarify resolution failed for run %s", run_id)
+            return web.json_response(_openai_error(str(exc)), status=500)
+
+        if not resolved:
+            return web.json_response(
+                _openai_error(
+                    f"Run has no pending clarification: {run_id}/{clarify_id}",
+                    code="clarify_not_pending",
+                ),
+                status=409,
+            )
+
+        self._set_run_status(
+            run_id,
+            "running",
+            last_event="clarify.responded",
+            clarify_id=None,
+        )
+        q = self._run_streams.get(run_id)
+        if q is not None:
+            try:
+                q.put_nowait({
+                    "event": "clarify.responded",
+                    "run_id": run_id,
+                    "clarify_id": clarify_id,
+                    "timestamp": time.time(),
+                })
+            except Exception:
+                pass
+
+        return web.json_response({
+            "object": "hermes.run.clarification_response",
+            "run_id": run_id,
+            "clarify_id": clarify_id,
+            "resolved": True,
+        })
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -4664,11 +4820,20 @@ class APIServerAdapter(BasePlatformAdapter):
                         unregister_gateway_notify(approval_session_key)
                 except Exception:
                     pass
+                try:
+                    from tools.clarify_gateway import clear_session
+
+                    clarify_session_key = self._run_clarify_sessions.get(run_id)
+                    if clarify_session_key:
+                        clear_session(clarify_session_key)
+                except Exception:
+                    pass
                 self._run_streams.pop(run_id, None)
                 self._run_streams_created.pop(run_id, None)
                 self._active_run_agents.pop(run_id, None)
                 self._active_run_tasks.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
+                self._run_clarify_sessions.pop(run_id, None)
 
             stale_statuses = [
                 run_id
@@ -4781,6 +4946,10 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
+            self._app.router.add_post(
+                "/v1/runs/{run_id}/clarifications/{clarify_id}/respond",
+                self._handle_run_clarification,
+            )
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering

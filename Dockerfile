@@ -26,10 +26,26 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/.playwright
 # replaces tini with s6-overlay's /init (PID 1 = s6-svscan), which reaps
 # zombies non-blockingly on SIGCHLD and additionally supervises the main
 # hermes process, the dashboard, and per-profile gateways.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    ca-certificates curl iputils-ping python3 python-is-python3 ripgrep ffmpeg gcc g++ make cmake python3-dev python3-venv libffi-dev libolm-dev procps git openssh-client docker-cli xz-utils && \
-    rm -rf /var/lib/apt/lists/*
+RUN sed -i 's|http://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' /etc/apt/sources.list.d/debian.sources && \
+    sed -i 's|http://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g' /etc/apt/sources.list.d/debian.sources
+
+RUN set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    apt_opts="-o Acquire::Retries=10 -o Acquire::http::Pipeline-Depth=0 -o Acquire::http::No-Cache=True -o Acquire::http::Timeout=60"; \
+    packages="ca-certificates curl iputils-ping python3 python-is-python3 ripgrep ffmpeg gcc g++ make cmake python3-dev python3-venv libffi-dev libolm-dev procps git openssh-client docker-cli xz-utils"; \
+    apt-get update ${apt_opts}; \
+    for attempt in 1 2 3 4 5 6; do \
+        if apt-get install -y --download-only --no-install-recommends ${apt_opts} ${packages}; then \
+            break; \
+        fi; \
+        if [ "$attempt" = "6" ]; then \
+            exit 1; \
+        fi; \
+        sleep $((attempt * 15)); \
+        apt-get update ${apt_opts}; \
+    done; \
+    apt-get install -y --no-download --no-install-recommends ${packages}; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*
 
 # ---------- s6-overlay install ----------
 # s6-overlay provides supervision for the main hermes process, the dashboard,

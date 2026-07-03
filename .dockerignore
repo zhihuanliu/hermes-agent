@@ -51,6 +51,7 @@ ui-tui/packages/hermes-ink/dist/
 .pytest_cache/
 .coverage
 htmlcov/
+*.tar
 
 # Documentation
 *.md

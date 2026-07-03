@@ -9,6 +9,7 @@ Covers:
 """
 
 import asyncio
+import json
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,7 @@ from gateway.platforms.api_server import (
     security_headers_middleware,
 )
 from tools import approval as approval_mod
+from tools import clarify_gateway
 
 
 # ---------------------------------------------------------------------------
@@ -49,8 +51,30 @@ def _create_runs_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
     app.router.add_post("/v1/runs/{run_id}/approval", adapter._handle_run_approval)
+    app.router.add_post(
+        "/v1/runs/{run_id}/clarifications/{clarify_id}/respond",
+        adapter._handle_run_clarification,
+    )
     app.router.add_post("/v1/runs/{run_id}/stop", adapter._handle_stop_run)
     return app
+
+
+async def _read_sse_event(resp, event_name: str, timeout: float = 3.0) -> dict:
+    """Read SSE data lines until the named event arrives."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise AssertionError(f"Timed out waiting for SSE event {event_name!r}")
+        line = await asyncio.wait_for(resp.content.readline(), timeout=remaining)
+        if not line:
+            raise AssertionError(f"SSE stream ended before {event_name!r}")
+        text = line.decode().strip()
+        if not text.startswith("data: "):
+            continue
+        event = json.loads(text[len("data: "):])
+        if event.get("event") == event_name:
+            return event
 
 
 def _make_slow_agent(**kwargs):
@@ -425,6 +449,163 @@ class TestRunEvents:
                     approval_mod._gateway_queues.pop(victim_run, None)
                 victim_interrupted.set()
                 attacker_interrupted.set()
+
+    @pytest.mark.asyncio
+    async def test_clarify_request_response_unblocks_run(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+
+                def _run(user_message=None, conversation_history=None, task_id=None):
+                    answer = mock_agent.clarify_callback("Choose target", ["A", "B"])
+                    return {"final_response": f"picked {answer}"}
+
+                mock_agent.run_conversation.side_effect = _run
+                mock_agent.session_prompt_tokens = 1
+                mock_agent.session_completion_tokens = 2
+                mock_agent.session_total_tokens = 3
+                mock_create.return_value = mock_agent
+
+                resp = await cli.post("/v1/runs", json={"input": "need a choice"})
+                assert resp.status == 202
+                run_id = (await resp.json())["run_id"]
+
+                events_resp = await cli.get(f"/v1/runs/{run_id}/events")
+                assert events_resp.status == 200
+                clarify_event = await _read_sse_event(events_resp, "clarify.request")
+
+                assert clarify_event["run_id"] == run_id
+                assert clarify_event["session_key"] == run_id
+                assert clarify_event["question"] == "Choose target"
+                assert clarify_event["choices"] == ["A", "B"]
+                clarify_id = clarify_event["clarify_id"]
+
+                status_resp = await cli.get(f"/v1/runs/{run_id}")
+                status = await status_resp.json()
+                assert status["status"] == "waiting_for_clarify"
+                assert status["last_event"] == "clarify.request"
+                assert status["clarify_id"] == clarify_id
+
+                answer_resp = await cli.post(
+                    f"/v1/runs/{run_id}/clarifications/{clarify_id}/respond",
+                    json={"response": "B"},
+                )
+                assert answer_resp.status == 200
+                answer_data = await answer_resp.json()
+                assert answer_data["object"] == "hermes.run.clarification_response"
+                assert answer_data["resolved"] is True
+
+                responded = await _read_sse_event(events_resp, "clarify.responded")
+                assert responded["clarify_id"] == clarify_id
+                completed = await _read_sse_event(events_resp, "run.completed")
+                assert completed["output"] == "picked B"
+
+    @pytest.mark.asyncio
+    async def test_clarification_unknown_run_returns_404(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                "/v1/runs/run_missing/clarifications/clarify_missing/respond",
+                json={"response": "answer"},
+            )
+            assert resp.status == 404
+            data = await resp.json()
+        assert data["error"]["code"] == "run_not_found"
+
+    @pytest.mark.asyncio
+    async def test_clarification_empty_response_returns_400(self, adapter):
+        app = _create_runs_app(adapter)
+        run_id = "run_empty_clarify"
+        adapter._run_statuses[run_id] = {"run_id": run_id, "status": "waiting_for_clarify"}
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/v1/runs/{run_id}/clarifications/clarify_1/respond",
+                json={"response": "  "},
+            )
+            assert resp.status == 400
+            data = await resp.json()
+        assert data["error"]["code"] == "missing_response"
+
+    @pytest.mark.asyncio
+    async def test_clarification_stale_id_returns_409(self, adapter):
+        app = _create_runs_app(adapter)
+        run_id = "run_stale_clarify"
+        adapter._run_statuses[run_id] = {"run_id": run_id, "status": "waiting_for_clarify"}
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/v1/runs/{run_id}/clarifications/clarify_stale/respond",
+                json={"response": "answer"},
+            )
+            assert resp.status == 409
+            data = await resp.json()
+        assert data["error"]["code"] == "clarify_not_pending"
+
+    @pytest.mark.asyncio
+    async def test_clarification_cannot_resolve_another_run(self, adapter):
+        app = _create_runs_app(adapter)
+        victim_run = "run_victim_clarify"
+        attacker_run = "run_attacker_clarify"
+        clarify_id = "clarify_cross_run"
+        clarify_gateway.register(
+            clarify_id=clarify_id,
+            session_key=victim_run,
+            question="Victim question",
+            choices=None,
+        )
+        adapter._run_statuses[attacker_run] = {
+            "run_id": attacker_run,
+            "status": "waiting_for_clarify",
+            "clarify_id": "clarify_other",
+        }
+        try:
+            async with TestClient(TestServer(app)) as cli:
+                resp = await cli.post(
+                    f"/v1/runs/{attacker_run}/clarifications/{clarify_id}/respond",
+                    json={"response": "answer"},
+                )
+                assert resp.status == 409
+                data = await resp.json()
+            assert data["error"]["code"] == "clarify_not_pending"
+            assert clarify_gateway.has_pending(victim_run)
+        finally:
+            clarify_gateway.clear_session(victim_run)
+
+    @pytest.mark.asyncio
+    async def test_stop_clears_pending_clarification(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.interrupt = MagicMock()
+
+                def _run(user_message=None, conversation_history=None, task_id=None):
+                    answer = mock_agent.clarify_callback("Choose target", ["A", "B"])
+                    return {"final_response": answer}
+
+                mock_agent.run_conversation.side_effect = _run
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                resp = await cli.post("/v1/runs", json={"input": "need a choice"})
+                assert resp.status == 202
+                run_id = (await resp.json())["run_id"]
+
+                events_resp = await cli.get(f"/v1/runs/{run_id}/events")
+                assert events_resp.status == 200
+                await _read_sse_event(events_resp, "clarify.request")
+                assert clarify_gateway.has_pending(run_id)
+
+                stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
+                assert stop_resp.status == 200
+
+                for _ in range(30):
+                    if not clarify_gateway.has_pending(run_id):
+                        break
+                    await asyncio.sleep(0.05)
+                assert not clarify_gateway.has_pending(run_id)
 
 
     @pytest.mark.asyncio
